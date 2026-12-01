@@ -13,6 +13,7 @@ from ..bbox.utils import decode_points, encode_points
 from ..checkpoint import checkpoint
 
 from .localagg_prob_fast import local_aggregate_prob_fast
+from .gnf_decoder import GNFSemanticDecoder
 
 from .loss import MultiLoss, OccupancyLoss  # noqa: F401
 
@@ -87,6 +88,7 @@ class GUSDHead(BaseModule):
                  # CUDA math remains FP32; only the large sparse semantic
                  # result retained until loss construction is stored in FP16.
                  sparse_semantic_storage_fp16=False,
+                 gnf_cfg=None,
                  # loss_bin FN (假空) 加权
                  # 默认 None = 不启用 (保持原 reduction='mean' 行为)
                  # 设为正数 (如 20) 后, GT=occupied 但 pred=empty 的体素 BCE 权重 × FN_loss_mult
@@ -144,6 +146,10 @@ class GUSDHead(BaseModule):
         self.loss_gs_cls = build_loss(loss_gs_cls)
         if output_all_gs:
             transformer['output_all_gs'] = True
+        self.gnf_cfg = gnf_cfg
+        if gnf_cfg is not None:
+            transformer = transformer.copy()
+            transformer['output_node_features'] = True
         self.transformer = build_transformer(transformer)
         self.num_refines = self.transformer.num_refines
         self.embed_dims = self.transformer.embed_dims
@@ -177,6 +183,18 @@ class GUSDHead(BaseModule):
             self.gs_seed_scales = [self.scale_range[1]] * len(self.transformer.num_refines)
 
         self.aggregator = local_aggregate_prob_fast.LocalAggregator(**cuda_kwargs)
+
+        if self.gnf_cfg is not None:
+            if self.aggregator.render_mode != 'sparse_voxel':
+                raise ValueError('GNF requires sparse_voxel rendering')
+            if self.pruning:
+                raise ValueError('GNF does not yet support Gaussian pruning')
+            if self.test_cfg.get('class_score_thresholds') is not None:
+                raise ValueError('GNF selection cannot depend on semantics before decoding')
+            if self.test_cfg.get('padding', True):
+                raise ValueError('GNF requires padding=False: closing creates undecoded voxel locations')
+            self.gnf_decoder = GNFSemanticDecoder(
+                self.embed_dims, self.num_classes, **self.gnf_cfg)
 
         self._init_layers()
 
@@ -302,7 +320,63 @@ class GUSDHead(BaseModule):
     # Forward
     # ========================================================================
 
-    def forward(self, mlvl_feats, img_metas):
+    def _gnf_render(self, support, occupancy, means, opas, scales, cov_inv,
+                    node_features, gt):
+        """Decode predicted occupied queries, union GT occupied in training."""
+        X, Y, Z = self.voxel_num.tolist()
+        scores = occupancy.new_zeros((1, 1, X * Y * Z))
+        scores[0, 0, support] = occupancy.detach()
+        _, coords = self._select_topk_occupied(scores.reshape(1, 1, X, Y, Z))
+        xyz = coords[0]
+        predicted = ((xyz[:, 0] * Y + xyz[:, 1]) * Z + xyz[:, 2]).long()
+        # Top-K can include zero scores outside renderer support. Restrict it
+        # to supported locations; absent features cannot be decoded.
+        if support.numel():
+            pos = torch.searchsorted(support, predicted)
+            safe = pos.clamp(max=support.numel() - 1)
+            predicted = predicted[(pos < support.numel()) & (support[safe] == predicted)]
+        else:
+            predicted = predicted[:0]
+        predicted = predicted.sort().values
+        if self.training:
+            if gt is None:
+                raise ValueError('GNF training requires voxel_semantics')
+            gt_indices = (gt.flatten() != self.empty_label).nonzero(as_tuple=False).squeeze(1)
+            if predicted.numel():
+                pos = torch.searchsorted(predicted, gt_indices)
+                safe = pos.clamp(max=predicted.numel() - 1)
+                intersection = ((pos < predicted.numel()) & (predicted[safe] == gt_indices)).sum()
+            else:
+                intersection = gt_indices.new_zeros(())
+            indices = torch.unique(torch.cat((predicted, gt_indices)), sorted=True)
+        else:
+            gt_indices = support.new_empty((0,))
+            intersection = support.new_zeros(())
+            indices = predicted
+
+        features = self.gnf_decoder.project(node_features.reshape(1, -1, self.embed_dims))
+        voxel_features, valid = self.aggregator.aggregate_features(
+            indices, means, opas, features, scales, cov_inv, self.scene_size)
+        x = torch.div(indices, Y * Z, rounding_mode='floor')
+        y = torch.div(indices, Z, rounding_mode='floor').remainder(Y)
+        z = indices.remainder(Z)
+        world = self._idx_to_world_coords(x, y, z)
+        # An occupied GT query can lie outside every truncated support box.
+        # Give it a real Gaussian feature via nearest-Gaussian aggregation;
+        # this changes semantic coverage only, never geometry occupancy.
+        if (~valid).any():
+            invalid = (~valid).nonzero(as_tuple=False).squeeze(1)
+            nearest = knn(1, means.detach().contiguous(),
+                          world[invalid].detach().unsqueeze(0).contiguous()).reshape(-1).long()
+            voxel_features = voxel_features.index_copy(0, invalid, features[0, nearest])
+        normalized = (world - self.pc_range[:3]) / self.scene_size
+        logits = self.gnf_decoder(voxel_features, normalized)
+        stats = torch.stack((predicted.new_tensor(predicted.numel()),
+                             predicted.new_tensor(gt_indices.numel()), intersection,
+                             (~valid).sum())).detach()
+        return indices, logits.softmax(dim=-1), stats
+
+    def forward(self, mlvl_feats, img_metas, voxel_semantics=None):
         B, Q = mlvl_feats[0].shape[0], self.num_query
 
         # 初始化 query points
@@ -340,7 +414,8 @@ class GUSDHead(BaseModule):
                 all_gs_opas.append(None)
                 continue
 
-            gs_params, semantics = pt_feats[i]  # 解包
+            gs_params, semantics = pt_feats[i][:2]
+            node_features = pt_feats[i][2] if self.gnf_cfg is not None else None
 
             _, Q_i, R_i, _ = refine_pts[i].shape
             G = Q_i * R_i
@@ -352,6 +427,8 @@ class GUSDHead(BaseModule):
             batch_bin_logits = []
             batch_density = []
             batch_sparse_indices = []
+            batch_semantic_indices = []
+            batch_gnf_stats = []
             batch_decoded_scales = []  # 收集解码后的 scales
             batch_decoded_opa = []     # 收集解码后的 opacity
             # 可以试试multi_apply等方法并行化
@@ -408,6 +485,13 @@ class GUSDHead(BaseModule):
                 if self.aggregator.render_mode == 'sparse_voxel':
                     batch_sparse_indices.append(rendered[0])
                     rendered_semantics = rendered[1]
+                    if self.gnf_cfg is not None:
+                        indices, rendered_semantics, stats = self._gnf_render(
+                            rendered[0], rendered[2], means, origi_opa, scales,
+                            CovInv, node_features[b:b+1],
+                            None if voxel_semantics is None else voxel_semantics[b])
+                        batch_semantic_indices.append(indices)
+                        batch_gnf_stats.append(stats)
                     if self.sparse_semantic_storage_fp16:
                         rendered_semantics = rendered_semantics.half()
                     batch_rendered_sem.append(rendered_semantics)
@@ -424,9 +508,11 @@ class GUSDHead(BaseModule):
                 all_gs_density.append(None)
                 all_gs_sparse.append(dict(
                     indices=batch_sparse_indices,
+                    semantic_indices=batch_semantic_indices if self.gnf_cfg is not None else batch_sparse_indices,
                     semantics=batch_rendered_sem,
                     occupancy=batch_bin_logits,
-                    density=batch_density))
+                    density=batch_density,
+                    gnf_stats=batch_gnf_stats))
             else:
                 rendered_sem = torch.cat(batch_rendered_sem, dim=0)
                 bin_logits = torch.cat(batch_bin_logits, dim=0)
@@ -701,10 +787,16 @@ class GUSDHead(BaseModule):
             return kth_thresh, occupied_idx
 
         # ---- 路径 2: topk (原逻辑) ----
+        ratio = self.test_cfg.get('score_topk_ratio', None)
+        if ratio is not None:
+            ratio = float(ratio)
+            if not 0 < ratio <= 1:
+                raise ValueError('score_topk_ratio must be in (0, 1]')
+            k = max(1, math.ceil(X * Y * Z * ratio))
+        else:
+            k = self.test_cfg.get('score_topk', 76800)
         bin_logits_topk, occupied_idx = torch.topk(
-            bin_logits.flatten(start_dim=1),
-            k=self.test_cfg.get('score_topk', 76800)
-        )
+            bin_logits.flatten(start_dim=1), k=k)
         # (B, K), (B, K)
         kth_thresh = bin_logits_topk[:, -1:]  # (B, 1)
         occupied_idx = _unravel_index(occupied_idx, (X, Y, Z))  # (B, K, 3)
@@ -804,7 +896,7 @@ class GUSDHead(BaseModule):
             if linear.numel() == 0:
                 linear = linear.new_tensor([(X // 2 * Y + Y // 2) * Z + Z // 2])
 
-            active_idx = sparse['indices'][b]
+            active_idx = sparse.get('semantic_indices', sparse['indices'])[b]
             active_sem = sparse['semantics'][b]
             fallback = active_sem.new_zeros((linear.numel(), self.num_classes))
             fallback[:, :self.num_classes - 1] = 1.0 / (self.num_classes - 1)
@@ -968,6 +1060,13 @@ class GUSDHead(BaseModule):
         loss_dict['loss_pts'] = losses_pts[-1]
         loss_dict['loss_gs'] = losses_gs[-1]
         loss_dict['loss_bin'] = losses_bin[-1]
+        if self.gnf_cfg is not None:
+            stats = torch.stack(all_gs_sparse[-1]['gnf_stats']).float().sum(dim=0)
+            loss_dict['gnf_predicted_count'] = stats[0]
+            loss_dict['gnf_gt_count'] = stats[1]
+            loss_dict['gnf_intersection_count'] = stats[2]
+            loss_dict['gnf_gt_recall'] = stats[2] / stats[1].clamp_min(1)
+            loss_dict['gnf_fallback_count'] = stats[3]
 
         # 中间层（弱监督）
         for i in range(num_dec_layers - 1):
@@ -1072,7 +1171,8 @@ class GUSDHead(BaseModule):
             for b in range(batch_size):
                 idx = sparse['indices'][b]
                 bin_flat[b, idx] = sparse['occupancy'][b]
-                semantics_flat[b, idx] = sparse['semantics'][b].argmax(dim=1)
+                sem_idx = sparse.get('semantic_indices', sparse['indices'])[b]
+                semantics_flat[b, sem_idx] = sparse['semantics'][b].argmax(dim=1)
             bin_logits = bin_flat.reshape(batch_size, 1, X, Y, Z)
             semantics = semantics_flat.reshape(batch_size, X, Y, Z)
             output_device = device
@@ -1084,7 +1184,11 @@ class GUSDHead(BaseModule):
             output_device = rendered_occ.device
 
         # 2. TopK / 分数阈值 占用过滤 → 构建 dense occ
-        kth_thresh, occupied_idx = self._select_topk_occupied(bin_logits, semantics)
+        if sparse is not None and getattr(self, 'gnf_cfg', None) is not None:
+            occupied_idx = [_unravel_index(idx, (X, Y, Z))
+                            for idx in sparse['semantic_indices']]
+        else:
+            _, occupied_idx = self._select_topk_occupied(bin_logits, semantics)
         dense_occ = torch.full(
             (batch_size, X, Y, Z), self.empty_label,
             dtype=torch.long, device=output_device)

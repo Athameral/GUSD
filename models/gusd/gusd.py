@@ -189,7 +189,10 @@ class GUSD(MVXTwoStageDetector):
         """
         img_feats = self.extract_feat(img, img_metas)
 
-        outs = self.pts_bbox_head(img_feats, img_metas)
+        if getattr(self.pts_bbox_head, 'gnf_cfg', None) is not None:
+            outs = self.pts_bbox_head(img_feats, img_metas, voxel_semantics=voxel_semantics)
+        else:
+            outs = self.pts_bbox_head(img_feats, img_metas)
         if mask_camera is None:
             mask_camera = torch.ones_like(voxel_semantics)
         loss_inputs = [voxel_semantics, mask_camera, outs]

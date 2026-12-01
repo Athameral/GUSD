@@ -31,6 +31,7 @@ class GUSDTransformer(BaseModule):
                  scales=[1.0],
                  pc_range=[],
                  output_all_gs=False,
+                 output_node_features=False,
                  use_gs_param_encoder=False,
                  use_explicit_parent=True,
                  use_node_hidden=True,
@@ -49,6 +50,7 @@ class GUSDTransformer(BaseModule):
         self.num_classes = num_classes
         self.num_layers = num_layers
         self.debug = debug
+        self.output_node_features = output_node_features
 
         self.decoder = GUSDTransformerDecoder(
             embed_dims, num_frames, num_views, num_points, num_layers, num_levels,
@@ -71,7 +73,7 @@ class GUSDTransformer(BaseModule):
             None if s is None else (
                 torch.nan_to_num(s[0]),  # gs_params
                 torch.nan_to_num(s[1])   # semantics
-            )
+            ) + ((torch.nan_to_num(s[2]),) if self.output_node_features else ())
             for s in cls_scores
         ]
         refine_pts = [None if p is None else torch.nan_to_num(p) for p in refine_pts]
@@ -334,7 +336,7 @@ class GUSDTransformerDecoderLayer(BaseModule):
             raw_output = raw_output.reshape(B, Q, self.num_refines, self.ga_geom_dim + self.num_classes)
             gs_params = raw_output[..., :self.ga_geom_dim]   # (B, Q, R, 8)
             semantics = raw_output[..., self.ga_geom_dim:]   # (B, Q, R, C)
-            cls_score = (gs_params, semantics)  # 打包为元组返回
+            cls_score = (gs_params, semantics, node_feat)  # optional feature exposure by caller
 
             # 在当前层结尾编码输出 GS 属性, 注入 query_feat 传递给下一层
             # GSPE
